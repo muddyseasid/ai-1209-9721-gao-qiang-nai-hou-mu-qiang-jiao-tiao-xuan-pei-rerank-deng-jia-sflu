@@ -26,6 +26,14 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p.add_argument("--items", type=int, default=1500, help="Number of candidate records")
     bench_p.add_argument("--batch-size", type=int, default=50, help="Target micro-batch size")
 
+    rule_bench_p = sub.add_parser(
+        "rule-bench",
+        help="Benchmark inspection-rule whole-batch vs shard-stream ranking parity and memory",
+    )
+    rule_bench_p.add_argument("--items", type=int, default=3000, help="Number of inspection samples")
+    rule_bench_p.add_argument("--shards", type=int, default=4, help="Number of shards")
+    rule_bench_p.add_argument("--top-k", type=int, default=None, help="Cap qualified candidates per shard")
+
     sub.add_parser(
         "fault-replay",
         aliases=["fuzz"],
@@ -54,6 +62,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         metrics = bench_svc.run_linear_bench(items=args.items, batch_size=args.batch_size)
         print(json.dumps(metrics.to_dict(), ensure_ascii=False, indent=2))
         return 0
+
+    if args.command == "rule-bench":
+        metrics = bench_svc.run_rule_ranking_bench(
+            items=args.items, shard_count=args.shards, top_k=args.top_k
+        )
+        print(json.dumps(metrics.to_dict(), ensure_ascii=False, indent=2))
+        return 0 if metrics.parity_equal else 1
 
     if args.command in {"fault-replay", "fuzz"}:
         report = bench_svc.run_fault_replay()

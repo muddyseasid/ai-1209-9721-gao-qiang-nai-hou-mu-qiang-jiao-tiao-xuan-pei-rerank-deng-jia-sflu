@@ -16,9 +16,11 @@
 6. **耐候漂移门控层 (`weather_drift_gate`)**：检测臭氧/紫外加速老化与压缩永久变形突变造成的分布漂移；隔离极端传感器尖峰，同时保留高风压与高邵氏硬度（>=78）建筑幕墙长尾候选并采取温和降权策略，最终裁决是否允许写入检查点。
 7. **对账与审计日志层 (`seal_reconcile_log`)**：执行批前批后数量守恒核对、串联全链路版本传播与冻结检查，并将对账结果持久化至 SQLite WAL。
 8. **等价验证与基准层 (`gasket_bench_cli`)**：执行逐条、微批、整批、乱序、分片五态等价对拍，内置异常数据回放和基于 `tracemalloc` 的线性内存与时延采样。
+9. **送检规则换版治理层 (`rule_rollout_gate`)**：维护邵氏硬度/紫外老化合格门槛的独立版本账本；对同批送检数据执行基线与候选规则的影子试跑（试跑行不写入正式 WAL）；以全显式 tie-breaker 产出确定性合格排序，并通过乱序分片 k 路堆合并复现整批顺序、以 `top_k` 截断约束峰值内存；换版门控同时约束采购延迟（合格率跌幅/新增拒绝比例/排序抖动）与耐候风险（放行基线拒绝样本一票否决），激活事务失败保留旧版、成功后拒绝旧版重放。
 
 ## 3. 跨模块版本传播与隔离机制
 
 - `gasket_ckpt_wal` 作为单一真相源发布生效的 `policy_version` 与 `revision`。
 - `shore_pad_filter`、`profile_tree_red` 与 `seal_weight_accum` 在处理微批前强制校验批次携带的版本标识是否仍为当前活跃且未冻结状态。
 - 当发生策略回滚（`rollback_policy`）或迟到批次撤回（`retract_batch`）时，`gasket_ckpt_wal` 在同一事务中将受影响批次和后续检查点标记为冻结（`frozen=1`），`weather_drift_gate` 与 `seal_reconcile_log` 拒绝任何陈旧或冻结态的累积结果写入。
+- `rule_rollout_gate` 使用独立 SQLite 账本（`inspection_rule_versions` / `rule_active_pointer` / `rule_trial_runs`），影子试跑行永远不进入 `gasket_ckpt_wal` 的正式批次与检查点表；候选修订不可变，激活事务先校验指针乐观锁再统一切换活跃指针并把旧活跃行置为 `superseded`，事务异常整体回滚以保留旧版；非 `candidate` 状态修订的试跑与激活请求一律拒绝，阻断旧版重放。

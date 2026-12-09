@@ -19,6 +19,7 @@ from gasket_fit_rank.gasket_bench_cli.contracts import (
     FaultReplayReport,
     ParityModeResult,
     ParityReport,
+    RuleRankingBenchMetrics,
 )
 from gasket_fit_rank.gasket_ckpt_wal import (
     GasketCkptWalService,
@@ -28,6 +29,12 @@ from gasket_fit_rank.gasket_ckpt_wal import (
 )
 from gasket_fit_rank.gasket_ckpt_wal.service import compute_payload_digest
 from gasket_fit_rank.profile_tree_red import ProfileTreeRedService
+from gasket_fit_rank.rule_rollout_gate import (
+    InspectionRuleSpec,
+    InspectionSample,
+    RuleRankingService,
+    compute_ranking_digest,
+)
 from gasket_fit_rank.seal_reconcile_log import SealReconcileLogService
 from gasket_fit_rank.seal_weight_accum import SealWeightAccumService
 from gasket_fit_rank.shore_pad_filter import ShorePadFilterService
@@ -41,6 +48,7 @@ class GasketBenchService:
         self._normalizer = ShorePadFilterService()
         self._reducer = ProfileTreeRedService()
         self._accum = SealWeightAccumService(self._reducer)
+        self._rule_ranking = RuleRankingService()
 
     def generate_batch(
         self,
@@ -301,11 +309,97 @@ class GasketBenchService:
         ledger.close()
 
         passed_cases = sum(1 for c in cases if c.passed)
+        cases.append(self._rule_rollout_fault_case())
         return FaultReplayReport(
             total_cases=len(cases),
-            passed_cases=passed_cases,
-            all_passed=passed_cases == len(cases),
+            passed_cases=sum(1 for c in cases if c.passed),
+            all_passed=all(c.passed for c in cases),
             cases=tuple(cases),
+        )
+
+    def _rule_rollout_fault_case(self) -> FaultCaseResult:
+        """Adversarial rule-rollout scenario: failed switch keeps old rule; success blocks replay."""
+        from gasket_fit_rank.rule_rollout_gate import (
+            InspectionRuleSpec,
+            InspectionSample,
+            PromotionGateConfig,
+            RuleRolloutLedger,
+            RuleRolloutService,
+            RuleVersionStateError,
+        )
+
+        ledger = RuleRolloutLedger(":memory:")
+        svc = RuleRolloutService(
+            ledger=ledger,
+            gate_config=PromotionGateConfig(min_trial_batches=1, min_total_samples=1),
+        )
+        base_spec = InspectionRuleSpec("epdm-rule", 50.0, 80.0, 15.0)
+        svc.seed_default_rule(base_spec)
+
+        # A loose candidate would release strips the baseline rejects; the gate must block it.
+        loose_spec = InspectionRuleSpec("epdm-rule", 40.0, 90.0, 5.0)
+        loose_rec = svc.register_candidate(loose_spec)
+        samples = [
+            InspectionSample(
+                sample_id=f"S{i}",
+                batch_id="B1",
+                shore_hardness=45.0 + i,
+                uv_aging_margin=10.0 + i,
+            )
+            for i in range(6)
+        ]
+        svc.run_shadow_trial(samples, loose_rec.revision, loose_spec, batch_id="B1")
+        blocked = svc.promote_if_passed(loose_spec.rule_id, loose_rec.revision)
+        old_survives = svc.get_active_rule().spec.uv_aging_margin_min == 15.0
+
+        # A clean tightened candidate passes on an isolated evidence buffer; afterwards old
+        # and same-revision replays both fail.
+        clean_ledger = RuleRolloutLedger(":memory:")
+        clean_svc = RuleRolloutService(
+            ledger=clean_ledger,
+            gate_config=PromotionGateConfig(min_trial_batches=1, min_total_samples=1),
+        )
+        clean_svc.seed_default_rule(base_spec)
+        tight_spec = InspectionRuleSpec("epdm-rule", 52.0, 78.0, 18.0)
+        tight_rec = clean_svc.register_candidate(tight_spec)
+        clean_samples = [
+            InspectionSample(
+                sample_id=f"C{i}",
+                batch_id="B2",
+                shore_hardness=60.0,
+                uv_aging_margin=40.0,
+                fit_relevance=0.5,
+            )
+            for i in range(8)
+        ]
+        clean_svc.run_shadow_trial(clean_samples, tight_rec.revision, tight_spec, batch_id="B2")
+        promoted = clean_svc.promote_if_passed(tight_spec.rule_id, tight_rec.revision)
+        switched = (
+            promoted["promotion"] is not None
+            and clean_svc.get_active_rule().revision == tight_rec.revision
+        )
+        replay_blocked = False
+        try:
+            clean_svc.ledger.activate_candidate(tight_spec.rule_id, tight_rec.revision)
+        except RuleVersionStateError:
+            replay_blocked = True
+        stale_trial_blocked = False
+        try:
+            clean_svc.ledger.assert_candidate_current(base_spec.rule_id, 1)
+        except RuleVersionStateError:
+            stale_trial_blocked = True
+        svc.close()
+        clean_svc.close()
+
+        passed = bool(blocked["promotion"] is None and old_survives and switched
+                      and replay_blocked and stale_trial_blocked)
+        return FaultCaseResult(
+            name="rule_rollout_gate_and_replay_rejection",
+            passed=passed,
+            detail=(
+                f"old_survives={old_survives}, switched={switched}, "
+                f"replay_blocked={replay_blocked}, stale_trial_blocked={stale_trial_blocked}"
+            ),
         )
 
     def run_linear_bench(self, items: int = 1500, batch_size: int = 50) -> BenchMetrics:
@@ -348,6 +442,77 @@ class GasketBenchService:
             p95_slice_ms=p95_ms,
             peak_memory_kib=peak_bytes / 1024.0,
             mean_loss=step.mean_loss,
+        )
+
+    def run_rule_ranking_bench(
+        self,
+        items: int = 3000,
+        shard_count: int = 4,
+        top_k: int | None = None,
+        seed: int = 321,
+    ) -> RuleRankingBenchMetrics:
+        """Benchmark deterministic rule ranking: whole-batch vs bounded-memory shard stream.
+
+        Verifies that out-of-order shard merges reproduce the whole-batch ranking while
+        keeping elapsed time linear and peak memory inside the same order-of-magnitude
+        envelope as the single-process sort.
+        """
+        if items <= 0 or shard_count <= 0:
+            raise ValueError("items and shard_count must be > 0")
+        rng = random.Random(seed)
+        rule = InspectionRuleSpec("bench-rule", 50.0, 80.0, 15.0, "benchmark")
+        samples = [
+            InspectionSample(
+                sample_id=f"S{i:06d}",
+                batch_id="BENCH-BATCH",
+                shore_hardness=round(45.0 + rng.random() * 40.0, 4),
+                uv_aging_margin=round(rng.random() * 80.0, 4),
+                fit_relevance=round(rng.random(), 4),
+                shard_id=f"shard-{i % shard_count}",
+            )
+            for i in range(items)
+        ]
+        shard_ids = [f"shard-{i}" for i in range(shard_count)]
+
+        tracemalloc.start()
+        t0 = time.perf_counter()
+        whole = self._rule_ranking.rank_batch(samples, rule, "BENCH-BATCH")
+        whole_elapsed = (time.perf_counter() - t0) * 1000.0
+        _, whole_peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+        tracemalloc.start()
+        t1 = time.perf_counter()
+        sharded = self._rule_ranking.shard_stream_rank(
+            samples, rule, "BENCH-BATCH", shard_ids, top_k=top_k
+        )
+        shard_elapsed = (time.perf_counter() - t1) * 1000.0
+        _, shard_peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+        if top_k is None:
+            parity_equal = (
+                compute_ranking_digest(whole.ranking) == compute_ranking_digest(sharded.ranking)
+                and whole.qualified_count == sharded.qualified_count
+            )
+        else:
+            # With bounded fragments only the global top-K qualified order is reconstructable;
+            # it must match the whole-batch run's leading qualified sequence exactly.
+            whole_top = [r.sample_id for r in whole.ranking if r.qualified][:top_k]
+            shard_top = [r.sample_id for r in sharded.ranking if r.qualified]
+            parity_equal = whole_top == shard_top and len(shard_top) == min(top_k, whole.qualified_count)
+        total_elapsed = whole_elapsed + shard_elapsed
+        return RuleRankingBenchMetrics(
+            items=items,
+            shard_count=shard_count,
+            top_k=top_k if top_k is not None else items,
+            whole_elapsed_ms=whole_elapsed,
+            shard_elapsed_ms=shard_elapsed,
+            throughput_items_per_sec=items / max(total_elapsed / 1000.0, 1e-9),
+            peak_memory_kib=max(whole_peak, shard_peak) / 1024.0,
+            parity_equal=parity_equal,
+            whole_peak_kib=whole_peak / 1024.0,
+            shard_peak_kib=shard_peak / 1024.0,
         )
 
     def run_demo(self) -> dict:

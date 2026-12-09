@@ -19,6 +19,14 @@
 - `weights: tuple[float, float, float, float]` — 4 维排序权重
 - `frozen: bool` — 策略回滚或撤回触发的冻结标记
 
+### 1.3 送检规则与换版治理（`rule_rollout_gate`）
+- `InspectionRuleSpec` — 合格门槛：`shore_hardness_min/max`（邵氏硬度闭区间）与 `uv_aging_margin_min`（紫外老化余量下界）；构造时校验有限、非负且下界不大于上界。
+- `InspectionSample` / `RankedSample` — 送检样本与携带合格判定、拒绝原因、名次的排序记录。
+- 合格排序键（全显式 tie-breaker）：合格优先 → `fit_relevance` 降序 → 紫外余量降序 → 硬度升序 → `sample_id` 升序，保证任意到达顺序与分片方式结果唯一。
+- `RuleComparison` — 同 `payload_digest` 下两版规则的新增拒绝、新增放行、双方拒绝集、Top 序差异与排序摘要比对。
+- `RuleVersionRecord` 生命周期：`candidate → active → superseded`，失败候选置 `rejected`；试跑仅接受 `candidate` 修订，激活仅接受 `candidate` 且校验活跃指针乐观锁。
+- `PromotionGateConfig` / `PromotionDecision` — 换版门控参数与系统裁决；门控在试跑批次数、样本量、合格率跌幅、新增拒绝比例、排序抖动及“放行基线拒绝样本”一票否决之间做确定性权衡。
+
 ## 2. 数值与窗口不变性要求
 
 1. **时间窗边界**：仅接纳满足 `window_start_ms - late_grace_ms <= event_ts_ms <= window_end_ms` 的样本；未来时间窗与超期迟到样本按类别剔除并记录拒绝明细。
@@ -36,10 +44,17 @@
 | `POST` | `/api/v1/gasket/batches` | 提交幕墙胶条选配批次，执行清洗、树归约、累积、门控与幂等落库 |
 | `POST` | `/api/v1/gasket/policies/rollback` | 回滚选配规则至指定历史版本并冻结受影响批次与检查点（支持乐观锁 `expected_revision`） |
 | `GET` | `/api/v1/gasket/audit` | 查询对账审计日志、版本切换与迟到撤回记录 |
+| `GET` | `/api/v1/inspection-rules/active` | 查询当前生效送检规则门槛与修订号 |
+| `POST` | `/api/v1/inspection-rules/candidates` | 登记候选送检规则修订（保持 `candidate` 不激活） |
+| `POST` | `/api/v1/inspection-rules/trials` | 同批送检数据双版本影子试跑，返回合格差异与排序对比（不写正式账本） |
+| `GET` | `/api/v1/inspection-rules/trials` | 查询影子试跑记录（支持 `rule_id` / `batch_id` 过滤） |
+| `POST` | `/api/v1/inspection-rules/promotions/evaluate` | 系统门控评估换版时机，返回 `promote` / `keep_baseline` 与量化原因 |
+| `POST` | `/api/v1/inspection-rules/promotions/activate` | 原子激活通过门控的候选；证据不足、状态失效或重放返回 HTTP 409 |
 
 ## 4. CLI 规范
 
 - `python3 -m gasket_fit_rank.cli demo`：运行端到端示范批次并打印结构化 JSON 诊断摘要。
 - `python3 -m gasket_fit_rank.cli bench --items 1500 --batch-size 50`：运行线性耗时、P95 延迟与 `tracemalloc` 峰值内存基准。
-- `python3 -m gasket_fit_rank.cli fault-replay`（别名 `fuzz`）：运行五态等价对拍及异常场景故障回放。
+- `python3 -m gasket_fit_rank.cli rule-bench --items 3000 --shards 4 --top-k 100`：送检规则整批排序与乱序分片堆合并的严格等价对拍、吞吐与有界峰值内存基准。
+- `python3 -m gasket_fit_rank.cli fault-replay`（别名 `fuzz`）：运行五态等价对拍及异常场景故障回放（含规则换版门控与旧版重放拒绝）。
 - `python3 -m gasket_fit_rank.cli serve --host 0.0.0.0 --port 8000`：启动 HTTP API 服务。

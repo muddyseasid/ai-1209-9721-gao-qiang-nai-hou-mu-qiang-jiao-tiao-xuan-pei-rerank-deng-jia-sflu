@@ -41,6 +41,29 @@ class TestGasketBenchCli(unittest.TestCase):
         self.assertGreater(metrics.throughput_items_per_sec, 0.0)
         self.assertGreater(metrics.peak_memory_kib, 0.0)
 
+    def test_rule_ranking_bench_keeps_parity_and_bounded_memory(self) -> None:
+        small = self.bench.run_rule_ranking_bench(items=600, shard_count=4, top_k=50)
+        large = self.bench.run_rule_ranking_bench(items=2400, shard_count=4, top_k=50)
+        self.assertTrue(small.parity_equal)
+        self.assertTrue(large.parity_equal)
+        # Linear scaling: 4x items must not cost more than 8x elapsed time (slack for GC).
+        ratio = (large.whole_elapsed_ms + large.shard_elapsed_ms) / max(
+            small.whole_elapsed_ms + small.shard_elapsed_ms, 1e-9
+        )
+        self.assertLess(ratio, 8.0)
+        # Bounded shard memory: capped fragments keep shard peak near the small-batch envelope.
+        self.assertLess(large.shard_peak_kib, large.whole_peak_kib * 1.5)
+
+    def test_cli_rule_bench_outputs_parity_metrics(self) -> None:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = cli_main(["rule-bench", "--items", "400", "--shards", "3", "--top-k", "25"])
+        self.assertEqual(code, 0)
+        data = json.loads(buf.getvalue())
+        self.assertTrue(data["parity_equal"])
+        self.assertEqual(data["items"], 400)
+        self.assertEqual(data["shard_count"], 3)
+
     def test_cli_demo_outputs_valid_json(self) -> None:
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):

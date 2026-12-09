@@ -67,3 +67,33 @@ class BenchMetrics:
             "peak_memory_kib": round(self.peak_memory_kib, 2),
             "mean_loss": round(self.mean_loss, 12),
         }
+
+
+@dataclass(frozen=True)
+class RuleRankingBenchMetrics:
+    """Scaling and parity telemetry for inspection-rule whole-batch vs shard-stream ranking."""
+
+    items: int
+    shard_count: int
+    top_k: int
+    whole_elapsed_ms: float
+    shard_elapsed_ms: float
+    throughput_items_per_sec: float
+    peak_memory_kib: float
+    parity_equal: bool
+    whole_peak_kib: float
+    shard_peak_kib: float
+
+    def to_dict(self) -> dict:
+        return {
+            "items": self.items,
+            "shard_count": self.shard_count,
+            "top_k": self.top_k,
+            "whole_elapsed_ms": round(self.whole_elapsed_ms, 3),
+            "shard_elapsed_ms": round(self.shard_elapsed_ms, 3),
+            "throughput_items_per_sec": round(self.throughput_items_per_sec, 2),
+            "peak_memory_kib": round(self.peak_memory_kib, 2),
+            "parity_equal": self.parity_equal,
+            "whole_peak_kib": round(self.whole_peak_kib, 2),
+            "shard_peak_kib": round(self.shard_peak_kib, 2),
+        }
